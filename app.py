@@ -3,6 +3,7 @@ from functools import wraps
 from pathlib import Path
 import hmac
 import hashlib
+import ipaddress
 import base64
 import binascii
 import os
@@ -36,7 +37,7 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 app = Flask(__name__)
 app.secret_key = os.environ.get("MULYAKSH_SECRET") or (
     hmac.new(DATABASE_URL.encode(), b"mulyaksh-session-signing-v1", hashlib.sha256).hexdigest()
-    if DATABASE_URL else "local-dev-only-change-before-deploy"
+    if DATABASE_URL else secrets.token_hex(32)
 )
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 app.config.update(
@@ -44,6 +45,24 @@ app.config.update(
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.environ.get("PUBLIC_BASE_URL", "").startswith("https://") or bool(DATABASE_URL),
 )
+
+
+@app.after_request
+def add_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(self), microphone=(), geolocation=()")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com data:; img-src 'self' https: data:; connect-src 'self'; "
+        "frame-src https://www.youtube.com https://youtube.com https://www.youtube-nocookie.com; "
+        "media-src 'self' https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+    )
+    if app.config["SESSION_COOKIE_SECURE"]:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
 
 
 def normalize_video_url(value):
@@ -163,7 +182,17 @@ def init_db():
                 )""",
                 """CREATE TABLE IF NOT EXISTS scans (
                     id BIGSERIAL PRIMARY KEY, product_id BIGINT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
-                    scanned_at TEXT NOT NULL, user_agent TEXT DEFAULT '', scan_type TEXT NOT NULL DEFAULT 'public'
+                    scanned_at TEXT NOT NULL, user_agent TEXT DEFAULT '', scan_type TEXT NOT NULL DEFAULT 'public',
+                    ip_fingerprint TEXT
+                )""",
+                """CREATE TABLE IF NOT EXISTS scan_phone_claims (
+                    product_id BIGINT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+                    scan_type TEXT NOT NULL, phone_fingerprint TEXT NOT NULL,
+                    scan_id BIGINT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+                    PRIMARY KEY(product_id, scan_type, phone_fingerprint)
+                )""",
+                """CREATE TABLE IF NOT EXISTS login_attempts (
+                    id BIGSERIAL PRIMARY KEY, fingerprint TEXT NOT NULL, attempted_at TEXT NOT NULL
                 )""",
                 """CREATE TABLE IF NOT EXISTS contact_requests (
                     id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, phone TEXT NOT NULL,
@@ -213,7 +242,17 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
                 scanned_at TEXT NOT NULL,
-                user_agent TEXT DEFAULT '', scan_type TEXT NOT NULL DEFAULT 'public'
+                user_agent TEXT DEFAULT '', scan_type TEXT NOT NULL DEFAULT 'public',
+                ip_fingerprint TEXT
+            );
+            CREATE TABLE IF NOT EXISTS scan_phone_claims (
+                product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+                scan_type TEXT NOT NULL, phone_fingerprint TEXT NOT NULL,
+                scan_id INTEGER NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+                PRIMARY KEY(product_id, scan_type, phone_fingerprint)
+            );
+            CREATE TABLE IF NOT EXISTS login_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, fingerprint TEXT NOT NULL, attempted_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS contact_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -239,6 +278,10 @@ def init_db():
                 conn.execute(f"ALTER TABLE products ADD COLUMN {column} TEXT DEFAULT ''")
         if "scan_type" not in scan_columns:
             conn.execute("ALTER TABLE scans ADD COLUMN scan_type TEXT NOT NULL DEFAULT 'public'")
+        if "ip_fingerprint" not in scan_columns:
+            conn.execute("ALTER TABLE scans ADD COLUMN ip_fingerprint TEXT")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS scans_product_type_ip_unique ON scans(product_id,scan_type,ip_fingerprint) WHERE ip_fingerprint IS NOT NULL")
+        conn.execute("CREATE INDEX IF NOT EXISTS login_attempts_fingerprint_time ON login_attempts(fingerprint,attempted_at)")
         for row in conn.execute("SELECT id FROM products WHERE hidden_code IS NULL OR hidden_code='' ").fetchall():
             conn.execute("UPDATE products SET hidden_code=? WHERE id=?", (uuid.uuid4().hex[:16], row[0]))
         if not conn.execute("SELECT 1 FROM app_meta WHERE key='demo_seeded'").fetchone():
@@ -305,6 +348,73 @@ def qr_expiry_from_days(value):
 
 def csrf_valid():
     return hmac.compare_digest(str(request.form.get("csrf", "")), str(session.get("csrf", "")))
+
+
+def visitor_ip_fingerprint():
+    # Only use the platform-provided Vercel header. Generic forwarding headers can
+    # be supplied by a direct client and must not control scan or login identity.
+    forwarded = request.headers.get("x-vercel-forwarded-for") or ""
+    candidate = forwarded.split(",", 1)[0].strip() or request.remote_addr or ""
+    try:
+        address = ipaddress.ip_address(candidate).compressed
+    except ValueError:
+        address = session.setdefault("visitor_id", secrets.token_urlsafe(24))
+    return hmac.new(str(app.secret_key).encode(), ("ip:" + address).encode(), hashlib.sha256).hexdigest()
+
+
+def phone_fingerprint(value):
+    digits = re.sub(r"\D", "", value or "")
+    if not 10 <= len(digits) <= 15:
+        return None
+    return hmac.new(str(app.secret_key).encode(), ("phone:" + digits).encode(), hashlib.sha256).hexdigest()
+
+
+def record_product_scan(conn, product_id, scan_type):
+    fingerprint = visitor_ip_fingerprint()
+    previous = conn.execute("SELECT COUNT(*) FROM scans WHERE product_id=? AND scan_type=?", (product_id, scan_type)).fetchone()[0]
+    phone_hash = session.get("visitor_phone_hash")
+    if phone_hash:
+        claimed = conn.execute(
+            "SELECT scan_id FROM scan_phone_claims WHERE product_id=? AND scan_type=? AND phone_fingerprint=?",
+            (product_id, scan_type, phone_hash),
+        ).fetchone()
+        if claimed:
+            return previous, True, claimed["scan_id"]
+    existing = conn.execute(
+        "SELECT id FROM scans WHERE product_id=? AND scan_type=? AND ip_fingerprint=?",
+        (product_id, scan_type, fingerprint),
+    ).fetchone()
+    if existing:
+        return previous, True, existing["id"]
+    cursor = conn.execute(
+        "INSERT INTO scans(product_id,scanned_at,user_agent,scan_type,ip_fingerprint) VALUES(?,?,?,?,?) "
+        "ON CONFLICT DO NOTHING RETURNING id",
+        (product_id, datetime.now(timezone.utc).isoformat(), request.headers.get("User-Agent", "")[:250], scan_type, fingerprint),
+    )
+    inserted = cursor.fetchone()
+    scan = conn.execute(
+        "SELECT id FROM scans WHERE product_id=? AND scan_type=? AND ip_fingerprint=?",
+        (product_id, scan_type, fingerprint),
+    ).fetchone()
+    return previous, not inserted, scan["id"] if scan else None
+
+
+def login_attempt_fingerprint(username):
+    identity = visitor_ip_fingerprint() + ":" + (username or "").strip().lower()[:80]
+    return hmac.new(str(app.secret_key).encode(), ("login:" + identity).encode(), hashlib.sha256).hexdigest()
+
+
+def login_attempts_blocked(fingerprint):
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
+    with db() as conn:
+        conn.execute("DELETE FROM login_attempts WHERE attempted_at<?", (cutoff,))
+        count = conn.execute("SELECT COUNT(*) FROM login_attempts WHERE fingerprint=? AND attempted_at>=?", (fingerprint, cutoff)).fetchone()[0]
+    return count >= 8
+
+
+def record_failed_login(fingerprint):
+    with db() as conn:
+        conn.execute("INSERT INTO login_attempts(fingerprint,attempted_at) VALUES(?,?)", (fingerprint, datetime.now(timezone.utc).isoformat()))
 
 
 def admin_required(fn):
@@ -477,12 +587,17 @@ def client_login():
         if not csrf_valid():
             abort(400)
         username = request.form.get("username", "").strip()
+        fingerprint = login_attempt_fingerprint(username)
+        if login_attempts_blocked(fingerprint):
+            flash("Too many sign-in attempts. Try again in 15 minutes.", "error")
+            return render_template("client_login.html"), 429
         with db() as conn:
             client = conn.execute("SELECT id,password_hash FROM clients WHERE LOWER(login_username)=LOWER(?)", (username,)).fetchone()
         if client and client["password_hash"] and check_password_hash(client["password_hash"], request.form.get("password", "")):
             session.clear()
             session["client_id"] = client["id"]
             return redirect(url_for("client_dashboard"))
+        record_failed_login(fingerprint)
         flash("Those client login details did not match.", "error")
     return render_template("client_login.html")
 
@@ -527,10 +642,9 @@ def product_page(public_id):
             abort(404)
         if qr_expired(product):
             return render_template("qr_expired.html", product=product), 410
-        previous = conn.execute("SELECT COUNT(*) FROM scans WHERE product_id=?", (product["id"],)).fetchone()[0]
-        conn.execute("INSERT INTO scans(product_id,scanned_at,user_agent,scan_type) VALUES(?,?,?,?)", (product["id"], datetime.now(timezone.utc).isoformat(), request.headers.get("User-Agent", "")[:250], "public"))
+        previous, already_seen, scan_id = record_product_scan(conn, product["id"], "public")
     video_url = normalize_video_url(product["video_url"])
-    return render_template("product.html", product=product, repeat=False, verification_scan=False, video_url=video_url, direct_video=is_direct_video(video_url))
+    return render_template("product.html", product=product, repeat=False, verification_scan=False, already_seen=already_seen, video_url=video_url, direct_video=is_direct_video(video_url))
 
 
 @app.get("/verify/<hidden_code>")
@@ -541,10 +655,55 @@ def verify_product(hidden_code):
             abort(404)
         if qr_expired(product):
             return render_template("qr_expired.html", product=product), 410
-        previous = conn.execute("SELECT COUNT(*) FROM scans WHERE product_id=? AND scan_type='hidden'", (product["id"],)).fetchone()[0]
-        conn.execute("INSERT INTO scans(product_id,scanned_at,user_agent,scan_type) VALUES(?,?,?,?)", (product["id"], datetime.now(timezone.utc).isoformat(), request.headers.get("User-Agent", "")[:250], "hidden"))
+        previous, already_seen, scan_id = record_product_scan(conn, product["id"], "hidden")
     video_url = normalize_video_url(product["video_url"])
-    return render_template("product.html", product=product, repeat=previous > 0, verification_scan=True, video_url=video_url, direct_video=is_direct_video(video_url))
+    return render_template("product.html", product=product, repeat=previous > 0 and not already_seen, verification_scan=True, already_seen=already_seen, video_url=video_url, direct_video=is_direct_video(video_url))
+
+
+@app.post("/product/<public_id>/phone")
+def register_scan_phone(public_id):
+    if not csrf_valid():
+        abort(400)
+    phone_hash = phone_fingerprint(request.form.get("phone", ""))
+    if not phone_hash:
+        flash("Enter a valid phone number with 10 to 15 digits.", "error")
+        return redirect(url_for("product_page", public_id=public_id))
+    scan_type = "hidden" if request.form.get("scan_type") == "hidden" else "public"
+    ip_hash = visitor_ip_fingerprint()
+    with db() as conn:
+        product = conn.execute("SELECT * FROM products WHERE public_id=? AND active=1", (public_id,)).fetchone()
+        if not product or qr_expired(product):
+            abort(404)
+        current = conn.execute(
+            "SELECT id FROM scans WHERE product_id=? AND scan_type=? AND ip_fingerprint=?",
+            (product["id"], scan_type, ip_hash),
+        ).fetchone()
+        if not current and session.get("visitor_phone_hash"):
+            current = conn.execute(
+                "SELECT scan_id AS id FROM scan_phone_claims WHERE product_id=? AND scan_type=? AND phone_fingerprint=?",
+                (product["id"], scan_type, session["visitor_phone_hash"]),
+            ).fetchone()
+        if current:
+            conn.execute(
+                "INSERT INTO scan_phone_claims(product_id,scan_type,phone_fingerprint,scan_id) VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
+                (product["id"], scan_type, phone_hash, current["id"]),
+            )
+            claim = conn.execute(
+                "SELECT scan_id FROM scan_phone_claims WHERE product_id=? AND scan_type=? AND phone_fingerprint=?",
+                (product["id"], scan_type, phone_hash),
+            ).fetchone()
+            if claim and claim["scan_id"] != current["id"]:
+                conn.execute("DELETE FROM scans WHERE id=?", (current["id"],))
+        else:
+            abort(409)
+    session["visitor_phone_hash"] = phone_hash
+    flash("Phone saved as a protected code for scan deduplication.", "success")
+    if scan_type == "hidden":
+        with db() as conn:
+            product = conn.execute("SELECT hidden_code FROM products WHERE public_id=?", (public_id,)).fetchone()
+        if product:
+            return redirect(url_for("verify_product", hidden_code=product["hidden_code"]))
+    return redirect(url_for("product_page", public_id=public_id))
 
 
 @app.get("/product/<public_id>/qr.png")
@@ -594,6 +753,10 @@ def admin_login():
             abort(400)
         username = os.environ.get("DEVELOPER_USERNAME", "MULYAKSH01").strip()
         password = os.environ.get("DEVELOPER_PASSWORD", "")
+        fingerprint = login_attempt_fingerprint(request.form.get("username", ""))
+        if login_attempts_blocked(fingerprint):
+            flash("Too many sign-in attempts. Try again in 15 minutes.", "error")
+            return render_template("admin_login.html"), 429
         if not username or not password:
             flash("Developer login is not configured. Set DEVELOPER_USERNAME and DEVELOPER_PASSWORD first.", "error")
         elif hmac.compare_digest(request.form.get("username", ""), username) and hmac.compare_digest(request.form.get("password", ""), password):
@@ -601,6 +764,7 @@ def admin_login():
             session["developer"] = True
             return redirect(url_for("admin_dashboard"))
         else:
+            record_failed_login(fingerprint)
             flash("Those login details did not match.", "error")
     return render_template("admin_login.html")
 
