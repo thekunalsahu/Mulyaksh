@@ -364,6 +364,12 @@ def visitor_ip_fingerprint():
 
 def phone_fingerprint(value):
     digits = re.sub(r"\D", "", value or "")
+    if digits.startswith("00"):
+        digits = digits[2:]
+    if digits.startswith("91") and len(digits) == 12:
+        digits = digits[2:]
+    elif digits.startswith("0") and len(digits) == 11:
+        digits = digits[1:]
     if not 10 <= len(digits) <= 15:
         return None
     return hmac.new(str(app.secret_key).encode(), ("phone:" + digits).encode(), hashlib.sha256).hexdigest()
